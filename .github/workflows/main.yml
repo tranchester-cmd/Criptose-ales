@@ -40,9 +40,20 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            ~/.buildozer
+            ~/.buildozer/android/platform/android-ndk-*
             .buildozer
-          key: buildozer-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
+          key: buildozer-v2-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
+
+      - name: SDK de Android (el que ya trae el servidor de GitHub)
+        run: |
+          echo "SDK: $ANDROID_HOME"; ls "$ANDROID_HOME/build-tools" "$ANDROID_HOME/platforms"
+          if [ ! -x "$ANDROID_HOME/tools/bin/sdkmanager" ]; then
+            sudo rm -rf "$ANDROID_HOME/tools"
+            sudo ln -s "$ANDROID_HOME/cmdline-tools/latest" "$ANDROID_HOME/tools"
+          fi
+          mkdir -p ~/.buildozer/android/platform
+          rm -rf ~/.buildozer/android/platform/android-sdk
+          ln -s "$ANDROID_HOME" ~/.buildozer/android/platform/android-sdk
 
       - name: Crear el APK (la primera vez tarda unos 20-40 minutos)
         run: yes | buildozer -v android debug
