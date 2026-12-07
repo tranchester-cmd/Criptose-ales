@@ -24,6 +24,9 @@ fullscreen = 0
 
 android.permissions = INTERNET, ACCESS_NETWORK_STATE
 android.api = 34
+# versión fija de las build-tools: sin esto la herramienta coge una versión de prueba (38.0.0rc1)
+# que no se puede descargar y el APK falla con «Aidl not found»
+android.build_tools_version = 34.0.0
 android.minapi = 24
 # solo 64 bits (todos los móviles de los últimos años); la pasada de 32 bits rompía el pip
 # interno de la herramienta y además alarga la compilación
