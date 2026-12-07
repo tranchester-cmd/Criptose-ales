@@ -214,8 +214,8 @@ class ListScreen(Screen):
         root.add_widget(top_bar("Cripto Señales", [("i", app.show_manual, 44),
                                                     ("Monedas", self.edit_coins, 92),
                                                     ("Actualizar", app.nu.refresh, 104)]))
-        self.status = Cell("Descargando datos...", size=12, color=hexc(MUTED),
-                           size_hint_y=None, height=dp(24), padding=(dp(12), 0))
+        # el estado se parte en varias líneas: así se lee el error entero si no hay conexión
+        self.status = Txt("Descargando datos...", size=12, color=hexc(MUTED), padding=(dp(12), dp(2)))
         root.add_widget(self.status)
         sv, self.box = scroller()
         root.add_widget(sv)

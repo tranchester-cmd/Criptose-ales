@@ -18,7 +18,18 @@ import sys
 import threading
 import time
 import traceback
+import socket
+import ssl
 import urllib.request
+
+socket.setdefaulttimeout(20)   # ninguna conexión puede quedarse colgada sin límite
+
+# Contexto https con los certificados de certifi: en Android Python no encuentra los del sistema
+try:
+    import certifi
+    SSL_CTX = ssl.create_default_context(cafile=certifi.where())
+except Exception:
+    SSL_CTX = ssl.create_default_context()
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -50,7 +61,8 @@ EVAL_DAYS = 30
 MIN_PROFIT = 0.03
 
 
-API_HOSTS = ["https://api.binance.com", "https://data-api.binance.vision"]
+# data-api.binance.vision: solo datos públicos de mercado, sin bloqueos por país; va primero
+API_HOSTS = ["https://data-api.binance.vision", "https://api.binance.com"]
 
 
 DAY_MS = 86_400_000
@@ -59,16 +71,43 @@ DAY_MS = 86_400_000
 BUY, SELL, WAIT = "COMPRAR", "VENDER", "ESPERAR"
 
 
+def net_diagnosis(host="data-api.binance.vision"):
+    """Qué falla de la conexión, paso a paso (para el mensaje de error en el móvil)."""
+    out = []
+    try:
+        socket.getaddrinfo(host, 443)
+        out.append("DNS ok")
+    except Exception as e:
+        out.append(f"DNS falla ({e})")
+    try:
+        import _ssl  # noqa: F401
+        out.append("ssl ok")
+    except Exception as e:
+        out.append(f"sin módulo ssl ({e})")
+    try:
+        out.append("certificados " + ("ok" if os.path.exists(certifi.where()) else "no encontrados"))
+    except Exception as e:
+        out.append(f"certifi falla ({e})")
+    return " · ".join(out)
+
+
+_DIAG = None
+
+
 def http_json(path):
+    global _DIAG
     last = None
     for host in API_HOSTS:
         try:
             req = urllib.request.Request(host + path, headers={"User-Agent": "CriptoSenales/1.0"})
-            with urllib.request.urlopen(req, timeout=20) as r:
+            with urllib.request.urlopen(req, timeout=12, context=SSL_CTX) as r:
                 return json.loads(r.read().decode())
         except Exception as e:  # prueba el siguiente servidor
             last = e
-    raise last
+    if _DIAG is None:
+        _DIAG = net_diagnosis()
+    raise RuntimeError(f"sin conexión con Binance ({type(last).__name__}: {getattr(last, 'reason', last)}) "
+                       f"[{_DIAG}]")
 
 
 class Store:
@@ -466,40 +505,88 @@ SEMAFORO_Z = 0.25
 
 
 # (texto, color de las letras y del borde, fondo del mismo tono)
-LIGHTS = {"buy": ("COMPRA", "#2ecc71", "#12301f"), "caution": ("PRECAUCIÓN", "#f0a030", "#352812"),
-          "sell": ("VENDE", "#ff5c5c", "#3a1517")}
+LIGHTS = {"buy": ("COMPRAR", "#4aa8ff", "#10243a"), "hold": ("MANTENER", "#f2d53c", "#332e0e"),
+          "sell": ("VENDER", "#2ecc71", "#12301f"), "wait": ("ESPERAR", "#f0a030", "#352812")}
+LOW_DAYS = 90          # "niveles mínimos": en el tramo más bajo del rango de los últimos 90 días
+LOW_POS = 0.10         # ... el 10 % inferior de ese rango
 
 
-def traffic_light(res):
-    """Semáforo a partir de la predicción final (IA + fórmula con noticias).
-    Devuelve (tipo, motivo, texto de ayuda)."""
+def low_level(r):
+    """(está en mínimos, mínimo, máximo, posición 0-1) del precio actual en el rango reciente."""
+    closes = [c for _, c in r["closes"][-LOW_DAYS:]] + [r["price"]]
+    lo, hi = min(closes), max(closes)
+    pos = (r["price"] - lo) / (hi - lo) if hi > lo else 0.5
+    return pos <= LOW_POS, lo, hi, pos
+
+
+def prediction_light(res):
+    """Lo que dice la predicción (IA + noticias): ("up" | "down" | "flat", motivo, líneas)."""
     fc = res["forecast"]
     d = fc["days"][-1]
     n = len(fc["days"])
-    s_n = fc["sigma"] * math.sqrt(n)              # lo que suele moverse en n días
+    s_n = fc["sigma"] * math.sqrt(n)
     lim = math.exp(SEMAFORO_Z * s_n) - 1
     z = math.log(1 + d["pct"]) / s_n if s_n else 0.0
     ai, f = d.get("ai_pct"), d.get("formula_pct", d["pct"])
     clash = (ai is not None and ai * f < 0
              and min(abs(math.log(1 + ai)), abs(math.log(1 + f))) > SEMAFORO_Z * s_n)
     if clash:
-        kind, why = "caution", "la IA y la fórmula de noticias apuntan en sentidos contrarios"
+        trend, why = "flat", "la IA y la fórmula de noticias apuntan en sentidos contrarios"
     elif z >= SEMAFORO_Z:
-        kind, why = "buy", f"se espera una subida clara (más de {pct(lim)} en {n} días)"
+        trend, why = "up", f"se espera una subida clara (más de {pct(lim)} en {n} días)"
     elif z <= -SEMAFORO_Z:
-        kind, why = "sell", f"se espera una bajada clara (más de {pct(-lim)} en {n} días)"
+        trend, why = "down", f"se espera una bajada clara (más de {pct(-lim)} en {n} días)"
     else:
-        kind, why = "caution", (f"el movimiento previsto es pequeño frente a lo que suele moverse "
-                                f"(menos de ±{pct(lim)[1:]} en {n} días)")
-    tip = [f"Semáforo: {LIGHTS[kind][0]} — {why}.",
-           f"Predicción final a {n} días: {pct(d['pct'])} ({fmt_price(d['pred'])} $), "
-           f"rango probable {fmt_price(d['lo'])} – {fmt_price(d['hi'])} $"]
+        trend, why = "flat", (f"el movimiento previsto es pequeño (menos de ±{pct(lim)[1:]} en {n} días)")
+    lines = [f"Predicción a {n} días: {pct(d['pct'])} ({fmt_price(d['pred'])} $), "
+             f"rango probable {fmt_price(d['lo'])} – {fmt_price(d['hi'])} $"]
     if ai is not None:
-        tip.append(f"IA {pct(ai)} (pesa {d['w_ai']:.0%}) · fórmula con noticias {pct(f)}")
-    tip.append(f"Verde si sube más de {pct(lim)}, rojo si baja más de {pct(-lim)}, naranja en medio "
-               f"o si IA y fórmula se contradicen.")
-    tip.append(f"Calculado a las {datetime.fromtimestamp(res['time'] / 1000):%H:%M}. "
-               "Orientativo: no es asesoramiento financiero.")
+        lines.append(f"IA {pct(ai)} (pesa {d['w_ai']:.0%}) · fórmula con noticias {pct(f)}")
+    lines.append(f"Calculada a las {datetime.fromtimestamp(res['time'] / 1000):%H:%M}.")
+    return trend, why, lines
+
+
+def traffic_light(res, r=None, p0=None):
+    """Semáforo. Devuelve (tipo, motivo, texto de ayuda) o None si aún no hay datos.
+    · Con precio de compra: VENDER (verde) si ya ganas al menos un MIN_PROFIT;
+      si no, MANTENER (amarillo), aunque vaya por debajo de lo que pagaste.
+    · Sin compra: COMPRAR (azul) si el precio está en mínimos; si no, ESPERAR (naranja)."""
+    if r is None and res is None:
+        return None
+    pred = prediction_light(res) if res else None
+    if r is not None and p0:
+        gain = r["price"] / p0 - 1
+        target = p0 * (1 + MIN_PROFIT)
+        if gain >= MIN_PROFIT:
+            kind, why = "sell", f"ganas {pct(gain)} sobre tu compra a {fmt_price(p0)} $ (beneficio claro)"
+        elif gain >= 0:
+            kind, why = "hold", (f"ganas solo {pct(gain)}: espera a pasar de {fmt_price(target)} $ "
+                                 f"(+{MIN_PROFIT:.0%})")
+        else:
+            kind, why = "hold", (f"vas un {pct(-gain)[1:]} por debajo de tu compra a {fmt_price(p0)} $: "
+                                 f"mantén hasta pasar de {fmt_price(target)} $")
+    elif r is not None and low_level(r)[0]:
+        _, lo, hi, posn = low_level(r)
+        kind, why = "buy", (f"está en mínimos: a solo un {posn:.0%} del suelo de su rango de {LOW_DAYS} días "
+                            f"({fmt_price(lo)} – {fmt_price(hi)} $)")
+    else:
+        kind = "wait"
+        if r is not None:
+            _, lo, hi, posn = low_level(r)
+            why = (f"no está en mínimos (está al {posn:.0%} de su rango de {LOW_DAYS} días, "
+                   f"{fmt_price(lo)} – {fmt_price(hi)} $)")
+        else:
+            why = "faltan los precios"
+        if pred:
+            why += "; " + pred[1]
+    tip = [f"Semáforo: {LIGHTS[kind][0]} — {why}."]
+    if pred:
+        tip += pred[2]
+    tip.append(f"Azul COMPRAR: precio en el {LOW_POS:.0%} más bajo de los últimos {LOW_DAYS} días. "
+               f"Amarillo MANTENER: tienes la moneda y aún no ganas un {MIN_PROFIT:.0%}. "
+               f"Verde VENDER: ganas al menos un {MIN_PROFIT:.0%} sobre tu precio de compra. "
+               "Naranja ESPERAR: el resto.")
+    tip.append("Orientativo: no es asesoramiento financiero.")
     return kind, why, "\n".join(tip)
 
 
@@ -634,6 +721,7 @@ class Nucleo:
                "buy": plain(fmt_est(est["buy"], now_ms)), "sell": plain(fmt_est(est["sell"], now_ms)),
                "sell_kind": None, "gain": None, "bought": None, "position": [], "reasons": r["reasons"],
                "est_info": est["info"]}
+        p0 = None
         if bt is not None:
             user = coin in self.bought_price
             p0 = self.bought_price[coin] if user else close_on(r["closes"], bt)
@@ -644,9 +732,9 @@ class Nucleo:
                 txt, kind, lines = holding_view(r, bt, p0, est, now_ms)
                 out["sell"], out["sell_kind"] = plain(txt), kind
                 out["position"] = [plain(x) for x in lines]
-        res = self.news.get(coin)
-        if res:
-            kind, why, tip = traffic_light(res)
+        light = traffic_light(self.news.get(coin), r, p0)
+        if light:
+            kind, why, tip = light
             out["light"], out["light_why"], out["light_tip"] = kind, plain(why), plain(tip)
         else:
             out["light"] = None
@@ -674,15 +762,20 @@ class Nucleo:
                     self._do_prices()
                 elif forced or not self.is_fresh(coin):
                     self._do_news(coin)
-            except Exception:
+            except Exception as e:
                 traceback.print_exc()
+                self.status = f"Error: {type(e).__name__}: {e}"[:400]
+                self._say("status")
 
     def _do_prices(self):
         self.status = "Actualizando precios..."
         self._say("status")
         now_ms = int(time.time() * 1000)
         errors, results = [], {}
-        for coin in list(self.coins):
+        coins = list(self.coins)
+        for i, coin in enumerate(coins, 1):
+            self.status = f"Descargando precios: {coin} ({i}/{len(coins)})..."
+            self._say("status")
             symbol = coin + QUOTE
             try:
                 update_symbol(self.store, symbol, now_ms)
@@ -691,6 +784,8 @@ class Nucleo:
             s = summarize(coin, self.store.candles(symbol), now_ms)
             if s:
                 results[coin] = s
+                self.results = dict(self.results, **{coin: s})
+                self._say("prices")      # cada moneda aparece en cuanto llega
             elif not any(e.startswith(coin + ":") for e in errors):
                 errors.append(f"{coin}: historial insuficiente o par {symbol} inexistente")
         fng = None
@@ -698,6 +793,9 @@ class Nucleo:
             fng = noticias.fear_greed()
         except Exception:
             pass
+        if results:
+            self.status = "La IA está repasando el historial (solo tarda la primera vez)..."
+            self._say("status")
         for coin, s in results.items():   # la IA aprende de los días cerrados
             try:
                 aprendizaje.learn(self.store, coin, s["closes"], s["scores"], fng)
