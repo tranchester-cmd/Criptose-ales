@@ -12,6 +12,7 @@ Todo el cálculo está en nucleo.py, noticias.py y aprendizaje.py (los mismos de
 import math
 import os
 import re
+import threading
 import time
 import webbrowser
 from datetime import datetime
@@ -260,83 +261,226 @@ class ListScreen(Screen):
 # ─────────────────────────── GRÁFICO ───────────────────────────
 
 class Chart(Widget):
+    """Gráfica de la moneda, igual que la del ordenador: a la izquierda los últimos 30 días y a la
+    derecha la previsión (hasta 1 mes) con su propia escala. Toca la previsión para ver cada día."""
+
+    PAST_DAYS = 30
+    PAST_FRAC = 0.40
+    C_PRICE, C_AI, C_FORM, C_BAND = TEXT, PURPLE, "#e0b04a", "#5f86ad"
+
     def __init__(self, **kw):
-        super().__init__(size_hint_y=None, height=dp(230), **kw)
-        self.res = None
+        super().__init__(size_hint_y=None, height=dp(290), **kw)
+        self.res, self.fut, self.geo, self.sel = None, [], None, None
         self.bind(pos=lambda *a: self.redraw(), size=lambda *a: self.redraw())
 
     def set(self, res):
         self.res = res
+        self.fut = self.future_points() if res else []
+        self.sel = None
         self.redraw()
 
-    def _text(self, txt, x, y, hex_, anchor="left"):
-        lb = CoreLabel(text=txt, font_size=sp(10))
+    def future_points(self):
+        r = self.res
+        now_t, now_p = r["time"], r["price"]
+        days = r["forecast"]["days"]
+        pts = [{"h": 0, "t": now_t, "pred": now_p, "ai": now_p, "formula": now_p, "lo": now_p, "hi": now_p,
+                "p_up": None}]
+        for k, x in enumerate(days, start=1):
+            pts.append({"h": k, "t": x["t"], "pred": x["pred"], "ai": x.get("ai"), "formula": x.get("formula"),
+                        "lo": x["lo"], "hi": x["hi"], "p_up": x.get("p_up")})
+        for o in r.get("outlook") or []:
+            if o["h"] > len(days) and "lo" in o:
+                pts.append({"h": o["h"], "t": o["t"], "pred": o["pred"], "ai": o.get("ai"),
+                            "formula": o.get("formula"), "lo": o["lo"], "hi": o["hi"], "p_up": o.get("p_up")})
+        return pts
+
+    def series(self):
+        f = self.fut
+        up = f[-1]["pred"] >= f[0]["pred"]
+        col_ = N.GAIN_UP if up else N.GAIN_DOWN
+        if all(p["ai"] is not None and p["formula"] is not None for p in f):
+            return [("formula", "Tendencia", self.C_FORM, dp(1.0), True),
+                    ("ai", "IA", self.C_AI, dp(1.2), False),
+                    ("pred", "Final", col_, dp(1.8), False)]
+        return [("pred", "Predicción", col_, dp(1.8), False)]
+
+    def _tex(self, txt, size=10, bold=False):
+        lb = CoreLabel(text=txt, font_size=sp(size), bold=bold)
         lb.refresh()
-        tex = lb.texture
+        return lb.texture
+
+    def _text(self, txt, x, y, hex_, anchor="left", size=10, bold=False):
+        tex = self._tex(txt, size, bold)
         dx = {"left": 0, "right": tex.width, "center": tex.width / 2}[anchor]
         Color(*hexc(hex_))
         Rectangle(texture=tex, size=tex.size, pos=(x - dx, y - tex.height / 2))
+        return tex.width
 
     def redraw(self):
         self.canvas.clear()
-        res = self.res
-        if not res or self.width < 10:
+        if not self.res or len(self.fut) < 2 or self.width < 50:
             return
-        days = res["forecast"]["days"]
-        hist = [(t + N.DAY_MS, v) for t, v in res["history"]]
-        now_t, now_p = res["time"], res["price"]
-        pts = hist + [(now_t, now_p)]
-        ys = [v for _, v in pts] + [d["lo"] for d in days] + [d["hi"] for d in days]
-        ys += [d["ai"] for d in days if "ai" in d]
-        y0, y1 = min(ys), max(ys)
-        pad = (y1 - y0) * 0.08 or y1 * 0.01
-        y0, y1 = y0 - pad, y1 + pad
-        t0, t1 = pts[0][0], days[-1]["t"]
-        L, R, T, B = dp(4), dp(62), dp(8), dp(18)
-
-        def X(t):
-            return self.x + L + (t - t0) / (t1 - t0) * (self.width - L - R)
-
-        def Y(v):
-            return self.y + B + (v - y0) / (y1 - y0) * (self.height - T - B)
-
+        r, fut = self.res, self.fut
+        now_t, now_p = r["time"], r["price"]
+        hist = [(t + N.DAY_MS, v) for t, v in r["history"]][-self.PAST_DAYS:] + [(now_t, now_p)]
+        ser = self.series()
+        hmax = fut[-1]["h"]
+        W, H = self.width, self.height
+        L, R, B = dp(44), dp(92), dp(30)
+        lh = dp(15)
         with self.canvas:
-            for k in range(4):   # rejilla y precios
-                v = y0 + (y1 - y0) * k / 3
-                Color(*hexc("#1b2430"))
-                Line(points=[self.x + L, Y(v), self.right - R, Y(v)], width=1)
-                self._text(N.fmt_price(v), self.right - R + dp(4), Y(v), DIM)
-            Color(*hexc(LINE))
-            Line(points=[X(now_t), self.y + B, X(now_t), self.top - T], width=1,
-                 dash_length=dp(3), dash_offset=dp(3))
-            # rango ±1σ
-            v = [X(now_t), Y(now_p), 0, 0, X(now_t), Y(now_p), 0, 0]
-            for d in days:
-                v += [X(d["t"]), Y(d["hi"]), 0, 0, X(d["t"]), Y(d["lo"]), 0, 0]
-            Color(74 / 255, 168 / 255, 1, 0.16)
-            Mesh(vertices=v, indices=list(range(len(v) // 4)), mode="triangle_strip")
-
-            def line(points, hex_, width=1.0, dashed=False):
-                flat = [z for t, val in points for z in (X(t), Y(val))]
-                Color(*hexc(hex_))
-                if dashed:
-                    Line(points=flat, width=1, dash_length=dp(2), dash_offset=dp(3))
+            # leyenda arriba (en varias líneas si no cabe)
+            legend = [("Precio", self.C_PRICE, False, None)] + \
+                     [(name, c_, dash, None) for _k, name, c_, _w, dash in reversed(ser)] + \
+                     [("Rango probable", None, False, "band")]
+            lx, ly = dp(4), self.top - dp(9)
+            for name, c_, dash, kind in legend:
+                wd = dp(20) + self._tex(name).width + dp(10)
+                if lx + wd > self.right - dp(4) and lx > dp(4):
+                    lx, ly = dp(4), ly - lh
+                x = self.x + lx
+                if kind == "band":
+                    Color(*hexc(self.C_BAND), 0.45)
+                    Rectangle(pos=(x, ly - dp(4)), size=(dp(16), dp(8)))
                 else:
-                    Line(points=flat, width=width)
+                    Color(*hexc(c_))
+                    if dash:
+                        Line(points=[x, ly, x + dp(16), ly], width=1, dash_length=dp(3), dash_offset=dp(2))
+                    else:
+                        Line(points=[x, ly, x + dp(16), ly], width=dp(1.2))
+                self._text(name, x + dp(19), ly, "#aab6c4")
+                lx += wd
+            last = fut[-1]
+            if last.get("p_up") is not None:
+                ly -= lh
+                plazo = "1 mes" if hmax >= 30 else f"{hmax} días"
+                self._text(f"Prob. de subida en {plazo}: {last['p_up']:.0%}  ·  toca la previsión",
+                           self.x + dp(4), ly, MUTED)
+            top = ly - dp(10)
+            bot = self.y + B
+            xs = self.x + L + (W - L - R) * self.PAST_FRAC
+            x1 = self.right - R
+            ys = [v for _, v in hist] + [q["lo"] for q in fut] + [q["hi"] for q in fut]
+            for k, *_ in ser:
+                ys += [q[k] for q in fut if q[k] is not None]
+            y0, y1 = min(ys), max(ys)
+            pad = (y1 - y0) * 0.06 or y1 * 0.01
+            y0, y1 = y0 - pad, y1 + pad
+            t0 = hist[0][0]
 
-            line(pts, TEXT, dp(1.2))
-            line([(now_t, now_p)] + [(d["t"], d["base"]) for d in days], MUTED, dashed=True)
-            if "ai" in days[0]:
-                line([(now_t, now_p)] + [(d["t"], d["ai"]) for d in days], PURPLE, dp(1.1))
-            fin = N.GAIN_UP if days[-1]["pct"] >= 0 else N.GAIN_DOWN
-            line([(now_t, now_p)] + [(d["t"], d["pred"]) for d in days], fin, dp(1.8))
-            Color(*hexc(fin))
-            for d in days:
-                Ellipse(pos=(X(d["t"]) - dp(2.5), Y(d["pred"]) - dp(2.5)), size=(dp(5), dp(5)))
-            self._text(N.fmt_date(pts[0][0] - N.DAY_MS), self.x + L, self.y + dp(8), DIM)
-            self._text("hoy", X(now_t), self.y + dp(8), DIM, "center")
-            self._text(datetime.fromtimestamp(days[-1]["t"] / 1000).strftime("%d/%m"),
-                       self.right - R, self.y + dp(8), DIM, "right")
+            def XP(t):
+                return self.x + L + (t - t0) / max(now_t - t0, 1) * (xs - self.x - L)
+
+            def XF(h):
+                return xs + math.sqrt(h / hmax) * (x1 - xs)
+
+            def Y(v):
+                return bot + (v - y0) / (y1 - y0) * (top - bot)
+
+            self.geo = (xs, x1, XF)
+            Color(1, 1, 1, 0.03)
+            Rectangle(pos=(xs, bot), size=(x1 - xs, top - bot))
+            for k in range(5):
+                v = y0 + (y1 - y0) * k / 4
+                Color(*hexc("#1b2430"))
+                Line(points=[self.x + L, Y(v), x1, Y(v)], width=1)
+                self._text(N.fmt_price(v), self.x + L - dp(3), Y(v), DIM, "right", 9)
+            for h, txt in [(1, "+1d"), (7, "1 sem"), (14, "2 sem"), (30, "1 mes")]:
+                if h > hmax:
+                    continue
+                Color(*hexc("#1f2a37"))
+                Line(points=[XF(h), bot, XF(h), top], width=1, dash_length=dp(2), dash_offset=dp(3))
+                self._text(txt, XF(h), bot - dp(8), DIM, "center", 9)
+            self._text(N.fmt_date(hist[0][0] - N.DAY_MS), self.x + L, bot - dp(8), DIM, "left", 9)
+            Color(*hexc("#3a4a5e"))
+            Line(points=[xs, bot, xs, top], width=1, dash_length=dp(3), dash_offset=dp(3))
+            self._text("hoy", xs, bot - dp(21), "#c9d3df", "center", 9)
+            # rango probable
+            v = []
+            for q in fut:
+                v += [XF(q["h"]), Y(q["hi"]), 0, 0, XF(q["h"]), Y(q["lo"]), 0, 0]
+            Color(*hexc("#4aa8ff"), 0.16)
+            Mesh(vertices=v, indices=list(range(len(v) // 4)), mode="triangle_strip")
+            # precio real
+            Color(*hexc(self.C_PRICE))
+            Line(points=[z for t, val in hist for z in (XP(t), Y(val))], width=dp(1.1))
+            # líneas de previsión
+            for k, _n, c_, w, dash in ser:
+                flat = [z for q in fut for z in (XF(q["h"]), Y(q[k]))]
+                Color(*hexc(c_))
+                if dash:
+                    Line(points=flat, width=1, dash_length=dp(4), dash_offset=dp(3))
+                else:
+                    Line(points=flat, width=w)
+                rr = dp(2.4) if k == "pred" else dp(1.8)
+                for q in fut[1:]:
+                    Ellipse(pos=(XF(q["h"]) - rr, Y(q[k]) - rr), size=(2 * rr, 2 * rr))
+            Color(*hexc(self.C_PRICE))
+            Ellipse(pos=(xs - dp(3), Y(now_p) - dp(3)), size=(dp(6), dp(6)))
+            # etiquetas al final de cada línea, separadas
+            labels = [(Y(last[k]), f"{n}  {N.pct(last[k] / now_p - 1)}", c_) for k, n, c_, *_ in ser]
+            labels += [(Y(last["hi"]), f"máx.  {N.pct(last['hi'] / now_p - 1)}", self.C_BAND),
+                       (Y(last["lo"]), f"mín.  {N.pct(last['lo'] / now_p - 1)}", self.C_BAND)]
+            labels.sort(key=lambda a: -a[0])
+            gap = dp(13)
+            yp = [a[0] for a in labels]
+            for i in range(1, len(yp)):
+                yp[i] = min(yp[i], yp[i - 1] - gap)
+            under = (bot + gap / 2) - yp[-1]
+            if under > 0:
+                yp = [min(top - gap / 2, y + under) for y in yp]
+                for i in range(1, len(yp)):
+                    yp[i] = min(yp[i], yp[i - 1] - gap)
+            for (yv, txt, c_), yl in zip(labels, yp):
+                Color(*hexc(c_))
+                Line(points=[x1 + dp(2), yv, x1 + dp(7), yl], width=1)
+                self._text(txt, x1 + dp(9), yl, c_, "left", 9, txt.startswith(("Final", "Predicción")))
+            # día tocado
+            if self.sel is not None:
+                q = fut[self.sel]
+                Color(1, 1, 1, 0.35)
+                Line(points=[XF(q["h"]), bot, XF(q["h"]), top], width=1)
+                when = datetime.fromtimestamp(q["t"] / 1000).strftime("%d/%m")
+                lines = [(f"{when} (+{q['h']} d)", "#ffffff")]
+                lines += [(f"{n}: {N.fmt_price(q[k])} ({N.pct(q[k] / now_p - 1)})", c_) for k, n, c_, *_ in ser]
+                lines.append((f"Rango: {N.fmt_price(q['lo'])} – {N.fmt_price(q['hi'])}", "#aab6c4"))
+                if q.get("p_up") is not None:
+                    lines.append((f"Prob. subida: {q['p_up']:.0%}", "#aab6c4"))
+                texs = [(self._tex(t, 9), c_) for t, c_ in lines]
+                bw = max(t.width for t, _ in texs) + dp(10)
+                bh = sum(t.height for t, _ in texs) + dp(8)
+                bx = XF(q["h"]) - bw - dp(6) if XF(q["h"]) - bw - dp(6) > self.x + L else XF(q["h"]) + dp(6)
+                by = top - bh
+                Color(*hexc("#0b0f14"), 0.92)
+                RoundedRectangle(pos=(bx, by), size=(bw, bh), radius=[dp(4)])
+                yy = top - dp(4)
+                for tex, c_ in texs:
+                    Color(*hexc(c_))
+                    Rectangle(texture=tex, size=tex.size, pos=(bx + dp(5), yy - tex.height))
+                    yy -= tex.height
+
+    def _pick(self, touch):
+        if not self.geo or not self.collide_point(*touch.pos):
+            return False
+        xs, x1, XF = self.geo
+        if touch.x < xs - dp(6):
+            if self.sel is not None:
+                self.sel = None
+                self.redraw()
+            return False
+        i = min(range(1, len(self.fut)), key=lambda j: abs(XF(self.fut[j]["h"]) - touch.x))
+        if i != self.sel:
+            self.sel = i
+            self.redraw()
+        return True
+
+    def on_touch_down(self, touch):
+        return self._pick(touch) or super().on_touch_down(touch)
+
+    def on_touch_move(self, touch):
+        if self.sel is not None and self.collide_point(*touch.pos):
+            return self._pick(touch)
+        return super().on_touch_move(touch)
 
 
 # ─────────────────────────── DETALLE ───────────────────────────
@@ -346,10 +490,10 @@ def news_line(x, links, date=True):
     s = x["score"]
     tone = col(("%+.2f" % s).replace(".", ","), N.GAIN_UP if s >= 0.12 else N.GAIN_DOWN if s <= -0.12 else MUTED)
     when = datetime.fromtimestamp(x["t"] / 1000).strftime("%d/%m %H:%M") + "  " if date else ""
-    title = esc(x["title"])
+    title = esc(x.get("title_es") or x["title"])
     link = x.get("link") or ""
     if link:
-        links.append(link)
+        links.append((link, (x.get("title_es") or x["title"]) != x["title"]))   # (enlace, ¿traducir?)
         title = f"[ref={len(links) - 1}][u]{title}[/u][/ref]"
     return f"{col(when, DIM)}[b]{tone}[/b]  {title} {col('· ' + esc(x['source']), DIM)}"
 
@@ -471,6 +615,15 @@ class DetailScreen(Screen):
                 rows.append(f"{col(f'{WEEKDAYS[dt.weekday()]} {dt:%d/%m}', MUTED)}   [b]{N.fmt_price(x['pred'])}[/b]"
                             f"  {col(N.pct(x['pct']), xc)}   {col(N.fmt_price(x['lo']) + ' - ' + N.fmt_price(x['hi']), DIM)}")
             p.add_widget(Txt("\n".join(rows), size=13))
+            if res.get("outlook"):                     # perspectiva a 1, 2 y 4 semanas (motor de predicción)
+                ol = []
+                for o in res["outlook"]:
+                    pc = N.GAIN_UP if o["p_up"] >= 0.55 else N.GAIN_DOWN if o["p_up"] <= 0.45 else MUTED
+                    rec = "aprendiendo..." if o["hit"] is None else f"acierta {o['hit']} % de {o['hit_n']}"
+                    ol.append(f"{col(str(o['h']) + ' d', MUTED)}  sube {col('%d %%' % round(100 * o['p_up']), pc)}  "
+                              f"[b]{N.pct(o['pct'])}[/b]  {col(N.pct(o['lo_pct']) + ' a ' + N.pct(o['hi_pct']), DIM)}  "
+                              f"{col(rec, DIM)}")
+                p.add_widget(Txt(col("[b]Perspectiva a 1, 2 y 4 semanas[/b]", PURPLE) + "\n" + "\n".join(ol), size=12))
             extra = []
             if fc["trend_hit"] is not None:
                 extra.append(f"La tendencia sola acertó la dirección a 3 días el {fc['trend_hit']} % "
@@ -557,9 +710,14 @@ class DetailScreen(Screen):
 
     def open_link(self, _w, ref):
         try:
-            open_url(self.links[int(ref)])
-        except (ValueError, IndexError):
-            pass
+            link, translate = self.links[int(ref)]
+        except (ValueError, IndexError, TypeError):
+            return
+        if not translate:
+            open_url(link)
+            return
+        # titular traducido: la noticia se abre también traducida (resolverla tarda un momento)
+        threading.Thread(target=lambda: open_url(N.noticias.translated_link(link)), daemon=True).start()
 
     def save_purchase(self):
         msg = self.app.nu.set_bought(self.coin, self.ti_date.text, self.ti_price.text)
@@ -594,7 +752,12 @@ class ManualScreen(Screen):
         root = BoxLayout(orientation="vertical")
         root.add_widget(top_bar("Manual", [("<", app.back, 44)]))
         sv, box = scroller()
-        box.add_widget(Txt(manual_markup(manual_android.MANUAL), size=14))
+        # Un bloque por párrafo: un solo texto tan largo supera el tamaño máximo de
+        # textura del móvil y se queda en blanco
+        for block in manual_markup(manual_android.MANUAL).split("\n\n"):
+            block = block.strip("\n")
+            if block:
+                box.add_widget(Txt(block, size=14))
         root.add_widget(sv)
         self.add_widget(root)
 

@@ -17,7 +17,7 @@ No necesita cuenta, clave ni pago: los datos salen de fuentes públicas y gratui
 
 # Primer uso
 1. Abre la app con conexión a internet.
-2. Descarga unos 1.500 días de precios de cada moneda y la IA estudia unos 2 años de historial. Tarda un poco la primera vez.
+2. Descarga unos 1.500 días de precios de cada moneda y el motor de predicción estudia unos 600 días de historial. Tarda un poco la primera vez.
 3. Después busca las noticias de cada moneda. Mientras tanto el semáforo pone «calculando...». Completar todas puede tardar uno o dos minutos.
 
 Las siguientes veces es mucho más rápido. Los precios se actualizan cada 15 minutos y las noticias cada 20 mientras la app está abierta.
@@ -26,7 +26,7 @@ Las siguientes veces es mucho más rápido. Los precios se actualizan cada 15 mi
 Una tarjeta por moneda con:
 - **Moneda y precio** actual en dólares (USDT).
 - **Señal técnica:** COMPRAR (verde), VENDER (rojo) o ESPERAR (gris), con su puntuación de -100 a +100.
-- **Semáforo:** COMPRA, PRECAUCIÓN o VENDE (ver más abajo).
+- **Semáforo:** COMPRAR, MANTENER, VENDER o ESPERAR (ver más abajo).
 - **Desde:** día en que empezó la señal y cuánto ha variado el precio desde entonces.
 - **Compra prob. / Venta prob.:** fechas probables de la próxima señal, según lo que han durado los ciclos pasados de esa moneda.
 - Si indicaste tu compra, lo que ganas o pierdes.
@@ -37,9 +37,10 @@ Toca una tarjeta para ver su detalle. El botón atrás del móvil vuelve a la li
 
 # Detalle de una moneda
 - **Semáforo** y el motivo.
-- **Gráfico:** línea blanca, el precio de los últimos 45 días; punteada gris, la tendencia sola; morada, la predicción de la IA; verde o roja, la predicción final. La zona sombreada es el rango probable (unos 2 de cada 3 casos).
+- **Gráfico:** a la izquierda, en blanco, el precio de los últimos 30 días; a la derecha, la previsión hasta 1 mes con su propia escala: amarilla discontinua, la tendencia con noticias; morada, la IA; verde o roja, la predicción final. La zona azul es el rango probable (unos 2 de cada 3 casos). Al final de cada línea sale cuánto sube o baja. **Toca la previsión** para ver los datos de cada día.
 - **Predicción día a día** con su rango y el desglose IA / fórmula.
 - **Tu compra** (ver más abajo).
+- **Perspectiva a 1, 2 y 4 semanas**: probabilidad de subida, previsto, rango y su historial real a ese plazo.
 - **Qué ha aprendido la IA.**
 - **Noticias recientes** y **noticias que movieron el precio**. Toca un titular para abrir la noticia.
 
@@ -64,12 +65,13 @@ Con tu compra, «Venta prob.» te dice si vender te deja al menos un 3 % de bene
 - Una fecha y **>= precio**: aún no toca vender y vas perdiendo; es el precio que necesitas.
 
 # Semáforo
-Resume la predicción final a 5 días, la que mezcla la IA con la fórmula de noticias:
-- **Verde, COMPRA:** se espera una subida clara.
-- **Naranja, PRECAUCIÓN:** el movimiento previsto es pequeño, o la IA y la fórmula apuntan en sentidos contrarios.
-- **Rojo, VENDE:** se espera una bajada clara.
+Te dice qué hacer con cada moneda, teniendo en cuenta tu compra si la has indicado:
+- **Azul, COMPRAR:** no tienes compra indicada y el precio está en mínimos (en el 10 % más bajo de su rango de los últimos 90 días).
+- **Amarillo, MANTENER:** tienes la moneda y todavía no ganas al menos un 3 % sobre tu precio de compra, también si vas perdiendo.
+- **Verde, VENDER:** tienes la moneda y ya ganas al menos un 3 %: beneficio claro.
+- **Naranja, ESPERAR:** no tienes compra indicada y el precio no está en mínimos.
 
-«Clara» es más de un cuarto de lo que esa moneda suele moverse en 5 días (en BTC, en torno a 1,5-2 %). El semáforo y la señal técnica miden cosas distintas: la señal es la tendencia de fondo (semanas); el semáforo, los próximos 5 días.
+En el detalle de la moneda verás el motivo y, como información adicional, la predicción a 5 días con IA y noticias.
 
 # Noticias y predicción
 Fuentes: Google Noticias (en inglés y español), CoinDesk, Cointelegraph, Decrypt y el índice de miedo y codicia del mercado cripto.
@@ -79,7 +81,7 @@ Cada titular recibe un tono de -1 (muy bajista) a +1 (muy alcista) con un diccio
 La predicción por fórmula suma tres partes: la tendencia de los últimos 20 días prolongada y perdiendo fuerza, la corrección por el tono de las noticias (con más peso cuanto más hayan acertado con esa moneda) y la corrección por el índice de miedo y codicia.
 
 # Módulo de IA
-La IA aprende sola: al principio estudia unos 2 años de historial de cada moneda; después aprende de cada día que cierra y de sus propias predicciones, que guarda y comprueba cuando llega el precio real. Así aprende también cuánto pesan de verdad las noticias.
+La IA es un motor de predicción que combina estadística y aprendizaje continuo: volatilidad GARCH (el ancho del rango), muchas variables (momentum, fuerza frente a BTC, medias de 50 y 200 días, volumen, RSI, miedo y codicia, funding de los futuros, Nasdaq y dólar, noticias) y cinco expertos que compiten («no cambia», la fórmula, dos IA de memoria larga y corta y un modelo de momentum). Con cada resultado real, el que acierta gana peso y el que falla lo pierde. Predice a 1 día, 1, 2 y 4 semanas con probabilidad de subida y rango calibrados, y solo aprende de una predicción cuando ha pasado su plazo, sin mirar nunca el futuro. Al principio estudia unos 600 días de historial; después aprende de cada día que cierra y de sus propias predicciones (así aprende también cuánto pesan de verdad las noticias).
 
 Lleva la cuenta de su error, del de la fórmula y del de suponer que «no cambia nada». La predicción final da más peso a la que se está equivocando menos.
 
