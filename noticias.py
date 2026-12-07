@@ -33,12 +33,22 @@ No usa Qt: se puede probar aparte. AVISO: es una estimación estadística, no un
 """
 
 import email.utils
+import hashlib
+import json
 import html
 import math
 import re
 import time
 import urllib.parse
+import ssl
 import urllib.request
+
+# Contexto https con los certificados de certifi: en Android Python no encuentra los del sistema
+try:
+    import certifi
+    SSL_CTX = ssl.create_default_context(cafile=certifi.where())
+except Exception:
+    SSL_CTX = ssl.create_default_context()
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 
@@ -153,11 +163,123 @@ def relevance(title, coin):
     return 0.0
 
 
+
+# ─────────────────────────── TRADUCCIÓN AL ESPAÑOL ───────────────────────────
+# Los titulares en inglés se muestran traducidos (el tono se sigue midiendo con el original).
+# Traductor gratuito de Google sin clave; cada titular se traduce una vez y se guarda.
+TRANSLATE_URL = ("https://translate.googleapis.com/translate_a/single?"
+                 "client=gtx&sl=auto&tl=es&dt=t&ie=UTF-8&oe=UTF-8")
+_TR_MEM = {}
+_ES_WORDS = re.compile(r"\b(el|la|los|las|del|que|por|para|con|una|sube|cae|según|más)\b")
+
+
+def _looks_spanish(text):
+    t = text.lower()
+    return bool(re.search(r"[ñáéíóú¿¡]", t)) or len(_ES_WORDS.findall(t)) >= 2
+
+
+def _gtx(lines):
+    body = urllib.parse.urlencode({"q": "\n".join(lines)}).encode()
+    req = urllib.request.Request(TRANSLATE_URL, data=body, headers={
+        "User-Agent": UA, "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8"})
+    ctx = globals().get("SSL_CTX")
+    kw = {"context": ctx} if ctx is not None else {}
+    with urllib.request.urlopen(req, timeout=15, **kw) as r:
+        data = json.loads(r.read().decode("utf-8"))
+    text = "".join(seg[0] for seg in (data[0] or []) if seg and seg[0])
+    return [x.strip() for x in text.split("\n")]
+
+
+def translate_es(titles, cache_get=None, cache_put=None, errors=None):
+    """{titular: titular en español}. Si el traductor falla, se queda el original."""
+    out, todo = {}, []
+    for t in dict.fromkeys(titles):
+        if not t or _looks_spanish(t):
+            out[t] = t
+            continue
+        k = "tr:es:" + hashlib.md5(t.encode("utf-8")).hexdigest()
+        c = _TR_MEM.get(k) or (cache_get(k) if cache_get else None)
+        if c:
+            out[t] = _TR_MEM[k] = c
+        else:
+            todo.append(t)
+    chunks, cur, size = [], [], 0
+    for t in todo:
+        if cur and (len(cur) >= 20 or size + len(t) > 3000):
+            chunks.append(cur)
+            cur, size = [], 0
+        cur.append(t.replace("\n", " "))
+        size += len(t) + 1
+    if cur:
+        chunks.append(cur)
+    failed = False
+    for ch in chunks:
+        res = None
+        if not failed:
+            try:
+                res = _gtx(ch)
+            except Exception as e:
+                failed = True                       # sin conexión con el traductor: no insistir
+                if errors is not None:
+                    errors.append(f"Traductor: {e} (se muestran los titulares originales)")
+        if res is not None and len(res) != len(ch):
+            res = []
+            for t in ch:                            # el lote no cuadra: uno a uno
+                try:
+                    res.append((_gtx([t]) or [t])[0])
+                except Exception:
+                    res.append(t)
+        for t, r in zip(ch, res or ch):
+            r = (r or "").strip() or t
+            out[t] = r
+            if res:
+                k = "tr:es:" + hashlib.md5(t.encode("utf-8")).hexdigest()
+                _TR_MEM[k] = r
+                if cache_put:
+                    cache_put(k, r)
+    return out
+
+
+def google_news_url(link):
+    """Dirección real de la noticia a partir del enlace de Google Noticias (si no lo es, la misma)."""
+    m = re.search(r"news\.google\.com/(?:rss/)?(?:articles|read)/([^?/#]+)", link or "")
+    if not m:
+        return link
+    gid = m.group(1)
+    page = http_get(f"https://news.google.com/rss/articles/{gid}?hl=en-US&gl=US&ceid=US:en").decode("utf-8", "replace")
+    sg = re.search(r'data-n-a-sg="([^"]+)"', page)
+    ts = re.search(r'data-n-a-ts="([^"]+)"', page)
+    if not sg or not ts:
+        return link
+    inner = ('["garturlreq",[["X","X",["X","X"],null,null,1,1,"US:en",null,1,null,null,null,null,null,0,1],'
+             f'"X","X",1,[1,1,1],1,1,null,0,0,null,0],"{gid}",{ts.group(1)},"{sg.group(1)}"]')
+    body = ("f.req=" + urllib.parse.quote(json.dumps([[["Fbv4je", inner]]]))).encode()
+    req = urllib.request.Request("https://news.google.com/_/DotsSplashUi/data/batchexecute", data=body, headers={
+        "User-Agent": UA, "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8"})
+    ctx = globals().get("SSL_CTX")
+    kw = {"context": ctx} if ctx is not None else {}
+    with urllib.request.urlopen(req, timeout=15, **kw) as r:
+        text = r.read().decode("utf-8", "replace")
+    data = json.loads(text.split("\n\n")[1])[:-2]
+    url = json.loads(data[0][2])[1]
+    return url if str(url).startswith("http") else link
+
+
+def translated_link(link):
+    """Enlace de la noticia abierto a través del traductor de Google, en español."""
+    real = link
+    try:
+        real = google_news_url(link)
+    except Exception:
+        pass                                    # si no se puede resolver, se traduce el de Google
+    return "https://translate.google.com/translate?sl=auto&tl=es&hl=es&u=" + urllib.parse.quote(real, safe="")
+
+
 # ─────────────────────────── DESCARGAS ───────────────────────────
 
 def http_get(url, timeout=15):
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Language": "en,es;q=0.8"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with urllib.request.urlopen(req, timeout=timeout, context=SSL_CTX) as r:
         return r.read()
 
 
@@ -174,18 +296,41 @@ def feed_get(url, max_age=600):
     return data
 
 
+def _rss_items(data):
+    """(titulo, enlace, medio, fecha) de cada <item>. Sin el lector XML de Python (expat), que no
+    viene en la app de Android: si no está, se leen las etiquetas con expresiones regulares."""
+    try:
+        root = ET.fromstring(data)
+        for it in root.iter("item"):
+            src_el = it.find("source")
+            yield (it.findtext("title") or "", it.findtext("link") or "",
+                   (src_el.text or "") if src_el is not None else "", it.findtext("pubDate"))
+        return
+    except ImportError:
+        pass
+    text = data.decode("utf-8", "replace") if isinstance(data, bytes) else data
+
+    def tag(block, name):
+        m = re.search(rf"<{name}\b[^>]*>(.*?)</{name}>", block, re.S | re.I)
+        if not m:
+            return ""
+        v = m.group(1).strip()
+        c = re.fullmatch(r"<!\[CDATA\[(.*?)\]\]>", v, re.S)
+        return c.group(1) if c else html.unescape(v)
+    for block in re.findall(r"<item\b[^>]*>(.*?)</item>", text, re.S | re.I):
+        yield tag(block, "title"), tag(block, "link"), tag(block, "source"), tag(block, "pubDate") or None
+
+
 def parse_rss(data, default_source=""):
     items = []
-    root = ET.fromstring(data)
-    for it in root.iter("item"):
-        title = html.unescape((it.findtext("title") or "").strip())
-        link = (it.findtext("link") or "").strip()
-        src_el = it.find("source")
-        source = (src_el.text or "").strip() if src_el is not None and src_el.text else default_source
+    for title, link, source, pub in _rss_items(data):
+        title = html.unescape(title.strip())
+        link = link.strip()
+        source = source.strip() or default_source
         if source and title.endswith(" - " + source):  # Google pone " - Medio" al final
             title = title[: -len(source) - 3].strip()
         try:
-            t = int(email.utils.parsedate_to_datetime(it.findtext("pubDate")).timestamp() * 1000)
+            t = int(email.utils.parsedate_to_datetime(pub).timestamp() * 1000)
         except Exception:
             continue
         if title:
@@ -461,6 +606,10 @@ def build(coin, closes, price_now, now_ms, cache_get, cache_put):
     fc = forecast(closes, price_now, now_ms, signal, weight, fng)
 
     recent.sort(key=lambda x: (-(x["rel"] * (0.4 + abs(x["score"]))), -x["t"]))
+    shown = recent[:25] + [i for e in events for i in e["items"]]
+    tr = translate_es([x["title"] for x in shown], cache_get, cache_put, errors)
+    for x in shown:
+        x["title_es"] = tr.get(x["title"], x["title"])
     return {
         "coin": coin, "time": now_ms, "recent": recent[:25], "n_recent": len(recent),
         "tone48": tone48, "tone7": tone7, "signal": signal, "n48": w48,

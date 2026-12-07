@@ -4,7 +4,7 @@
 title = Cripto Señales
 package.name = criptosenales
 package.domain = es.luistranche
-version = 1.2
+version = 1.3
 
 source.dir = .
 source.include_exts = py,png
